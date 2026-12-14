@@ -94,6 +94,8 @@ public class OCRDialog {
 
     // Current state
     private ProjectImageEntry<?> selectedEntry;
+    // Advanced when another entry is selected; a scan result is applied only to the entry it was started for
+    private final ResultGeneration entryGeneration = new ResultGeneration();
     // Counts label-image loads; FX thread only. A finished load applies only if it is the newest.
     private long labelLoadGeneration = 0;
     private static final String NO_LABEL_TEXT =
@@ -702,10 +704,23 @@ public class OCRDialog {
     }
 
     /**
+     * @param scanToken the token taken when a scan started
+     * @return true if another entry has been selected since, so the scan's result must be dropped
+     */
+    private boolean isStaleScan(long scanToken) {
+        if (entryGeneration.isCurrent(scanToken)) {
+            return false;
+        }
+        logger.debug("Dropped a scan result for an image that is no longer selected");
+        return true;
+    }
+
+    /**
      * Handles selection of a project entry from the list.
      */
     private void onEntrySelected(ProjectImageEntry<?> entry) {
         selectedEntry = entry;
+        entryGeneration.advance();
 
         // Save current field entries and image dimensions for metadata key preservation
         if (!fieldEntries.isEmpty() && labelImage != null) {
@@ -1820,6 +1835,7 @@ public class OCRDialog {
      * @param only the single entry to decode, or null to decode every entry with a region
      */
     private void decodeRegions(OCRFieldEntry only) {
+        final long scanToken = entryGeneration.current();
         progressIndicator.setVisible(true);
 
         PSMOption selectedPSM = psmCombo.getValue();
@@ -1918,6 +1934,7 @@ public class OCRDialog {
 
             final int failedCount = failed;
             Platform.runLater(() -> {
+                if (isStaleScan(scanToken)) return;
                 int emptyCount = 0;
                 for (Map.Entry<Integer, OCRFieldEntry> update : updates.entrySet()) {
                     OCRFieldEntry updated = update.getValue();
@@ -1982,6 +1999,7 @@ public class OCRDialog {
             });
         }).exceptionally(ex -> {
             Platform.runLater(() -> {
+                if (isStaleScan(scanToken)) return;
                 progressIndicator.setVisible(false);
                 logger.error("Rescan of drawn regions failed", ex);
                 Dialogs.showErrorMessage("Rescan Failed",
@@ -2161,6 +2179,7 @@ public class OCRDialog {
      * Performs AUTO mode scanning on full image: barcodes first, then OCR.
      */
     private void performAutoFullImageScan() {
+        final long scanToken = entryGeneration.current();
         if (labelImage == null) return;
 
         logger.info("Starting AUTO mode full image scan: barcodes then OCR");
@@ -2174,18 +2193,23 @@ public class OCRDialog {
                     if (barcodeResult.hasBarcode()) {
                         // Found barcodes - add them and then run OCR for any text
                         Platform.runLater(() -> {
+                            if (isStaleScan(scanToken)) return;
                             addAutoDetectedBarcodes(barcodeResult);
                             logger.info("AUTO: Found {} barcode(s), now running OCR",
                                     barcodeResult.getBarcodeCount());
                         });
                     }
                     // Also run OCR to find text
-                    runOCRAfterBarcodes(barcodeResult.hasBarcode());
+                    if (entryGeneration.isCurrent(scanToken)) {
+                        runOCRAfterBarcodes(barcodeResult.hasBarcode(), scanImage, scanToken);
+                    }
                 })
                 .exceptionally(ex -> {
                     // Barcode failed, just run OCR
                     logger.debug("Barcode detection failed, running OCR only: {}", ex.getMessage());
-                    runOCRAfterBarcodes(false);
+                    if (entryGeneration.isCurrent(scanToken)) {
+                        runOCRAfterBarcodes(false, scanImage, scanToken);
+                    }
                     return null;
                 });
     }
@@ -2193,7 +2217,7 @@ public class OCRDialog {
     /**
      * Runs OCR as part of AUTO mode scanning after barcode detection.
      */
-    private void runOCRAfterBarcodes(boolean foundBarcodes) {
+    private void runOCRAfterBarcodes(boolean foundBarcodes, BufferedImage imageToProcess, long scanToken) {
         PSMOption selectedPSM = psmCombo.getValue();
         OCRConfiguration.PageSegMode psm = selectedPSM != null ? selectedPSM.getMode() : OCRConfiguration.PageSegMode.AUTO;
 
@@ -2208,10 +2232,9 @@ public class OCRDialog {
                 .literalText(OCRPreferences.isLiteralText())
                 .build();
 
-        BufferedImage imageToProcess = preprocessForOCR(labelImage);
-
         OCRController.getInstance().performOCRAsync(imageToProcess, config)
                 .thenAccept(result -> Platform.runLater(() -> {
+                    if (isStaleScan(scanToken)) return;
                     // Don't clear existing barcodes - add OCR results
                     int barcodeCount = (int) fieldEntries.stream()
                             .filter(e -> e.getRegionType() == RegionType.BARCODE)
@@ -2242,6 +2265,7 @@ public class OCRDialog {
                 }))
                 .exceptionally(ex -> {
                     Platform.runLater(() -> {
+                        if (isStaleScan(scanToken)) return;
                         progressIndicator.setVisible(false);
                         if (foundBarcodes) {
                             Dialogs.showInfoNotification("Partial Scan Complete",
@@ -2306,6 +2330,7 @@ public class OCRDialog {
     }
 
     private void runOCR() {
+        final long scanToken = entryGeneration.current();
         if (labelImage == null) {
             Dialogs.showWarningNotification("No Label Image",
                     "Please select an image with a label first.");
@@ -2332,6 +2357,7 @@ public class OCRDialog {
 
         OCRController.getInstance().performOCRAsync(imageToProcess, config)
                 .thenAccept(result -> Platform.runLater(() -> {
+                    if (isStaleScan(scanToken)) return;
                     currentResult = result;
                     populateFieldsTable(result);
                     drawBoundingBoxes();
@@ -2345,6 +2371,7 @@ public class OCRDialog {
                 }))
                 .exceptionally(ex -> {
                     Platform.runLater(() -> {
+                        if (isStaleScan(scanToken)) return;
                         progressIndicator.setVisible(false);
                         Dialogs.showErrorMessage("OCR Failed", ex.getMessage());
                     });
@@ -2594,6 +2621,7 @@ public class OCRDialog {
     }
 
     private void scanSelectedRegion() {
+        final long scanToken = entryGeneration.current();
         if (!hasSelection || labelImage == null) {
             Dialogs.showWarningNotification("No Selection",
                     "Please draw a rectangle on the image first.");
@@ -2632,6 +2660,7 @@ public class OCRDialog {
             // Direct barcode scanning - no OCR config needed
             OCRController.getInstance().decodeBarcodeAsync(first.image)
                     .thenAccept(result -> Platform.runLater(() -> {
+                        if (isStaleScan(scanToken)) return;
                         progressIndicator.setVisible(false);
 
                         if (!result.hasBarcode()) {
@@ -2654,6 +2683,7 @@ public class OCRDialog {
                     }))
                     .exceptionally(ex -> {
                         Platform.runLater(() -> {
+                            if (isStaleScan(scanToken)) return;
                             progressIndicator.setVisible(false);
                             Dialogs.showErrorMessage("Barcode Scan Failed", ex.getMessage());
                         });
@@ -2675,6 +2705,7 @@ public class OCRDialog {
             java.util.concurrent.CompletableFuture.supplyAsync(
                             () -> decodeBest(candidates, RegionType.AUTO, config))
                     .thenAccept(best -> Platform.runLater(() -> {
+                        if (isStaleScan(scanToken)) return;
                         progressIndicator.setVisible(false);
                         UnifiedDecoderService.DecodedResult result = best.result;
 
@@ -2698,6 +2729,7 @@ public class OCRDialog {
                     }))
                     .exceptionally(ex -> {
                         Platform.runLater(() -> {
+                            if (isStaleScan(scanToken)) return;
                             progressIndicator.setVisible(false);
                             Dialogs.showErrorMessage("Auto Scan Failed", ex.getMessage());
                         });
@@ -2724,6 +2756,7 @@ public class OCRDialog {
                         }
                     })
                     .thenAccept(best -> Platform.runLater(() -> {
+                        if (isStaleScan(scanToken)) return;
                         progressIndicator.setVisible(false);
                         OCRResult result = best.result;
 
@@ -2745,6 +2778,7 @@ public class OCRDialog {
                     }))
                     .exceptionally(ex -> {
                         Platform.runLater(() -> {
+                            if (isStaleScan(scanToken)) return;
                             progressIndicator.setVisible(false);
                             Dialogs.showErrorMessage("Region Scan Failed", ex.getMessage());
                         });
@@ -2831,6 +2865,7 @@ public class OCRDialog {
      * Scans the entire image and adds each detected barcode as a field entry.
      */
     private void autoDetectBarcodes() {
+        final long scanToken = entryGeneration.current();
         if (labelImage == null) {
             Dialogs.showWarningNotification("No Label Image",
                     "Please select an image with a label first.");
@@ -2851,6 +2886,7 @@ public class OCRDialog {
 
         OCRController.getInstance().decodeBarcodeAsync(finalImage)
                 .thenAccept(result -> Platform.runLater(() -> {
+                    if (isStaleScan(scanToken)) return;
                     progressIndicator.setVisible(false);
 
                     if (!result.hasBarcode()) {
@@ -2878,6 +2914,7 @@ public class OCRDialog {
                 }))
                 .exceptionally(ex -> {
                     Platform.runLater(() -> {
+                        if (isStaleScan(scanToken)) return;
                         progressIndicator.setVisible(false);
                         Dialogs.showErrorMessage("Barcode Detection Failed", ex.getMessage());
                     });
@@ -2889,6 +2926,7 @@ public class OCRDialog {
      * Tries barcode detection with an inverted image as a fallback.
      */
     private void tryAutoDetectWithInversion() {
+        final long scanToken = entryGeneration.current();
         logger.debug("Retrying barcode detection with inverted image");
         progressIndicator.setVisible(true);
 
@@ -2896,6 +2934,7 @@ public class OCRDialog {
 
         OCRController.getInstance().decodeBarcodeAsync(invertedImage)
                 .thenAccept(result -> Platform.runLater(() -> {
+                    if (isStaleScan(scanToken)) return;
                     progressIndicator.setVisible(false);
 
                     if (!result.hasBarcode()) {
@@ -2919,6 +2958,7 @@ public class OCRDialog {
                 }))
                 .exceptionally(ex -> {
                     Platform.runLater(() -> {
+                        if (isStaleScan(scanToken)) return;
                         progressIndicator.setVisible(false);
                         Dialogs.showErrorMessage("Barcode Detection Failed", ex.getMessage());
                     });
@@ -3622,6 +3662,7 @@ public class OCRDialog {
      * Uses the appropriate decoder (OCR or barcode) based on each field's regionType.
      */
     private void applyTemplateToCurrentImage() {
+        final long scanToken = entryGeneration.current();
         if (currentTemplate == null) {
             Dialogs.showWarningNotification("No Template",
                     "Please load a template first.");
@@ -3731,6 +3772,7 @@ public class OCRDialog {
 
             // Update UI on FX thread after all regions are processed
             Platform.runLater(() -> {
+                if (isStaleScan(scanToken)) return;
                 fieldEntries.addAll(results);
 
                 // Sort by metadata key
@@ -3771,6 +3813,7 @@ public class OCRDialog {
             });
         }).exceptionally(ex -> {
             Platform.runLater(() -> {
+                if (isStaleScan(scanToken)) return;
                 progressIndicator.setVisible(false);
                 logger.error("Template apply failed", ex);
                 Dialogs.showErrorMessage("Template Apply Failed",

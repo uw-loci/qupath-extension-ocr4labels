@@ -51,6 +51,16 @@ public class OCREngine {
     }
 
     /**
+     * Creates an engine around the given Tesseract instance, already initialized. For tests.
+     *
+     * @param tesseract the instance every call goes through
+     */
+    OCREngine(ITesseract tesseract) {
+        this.tesseract = tesseract;
+        this.initialized = true;
+    }
+
+    /**
      * Initializes the OCR engine with the specified configuration.
      * Must be called before processing images.
      *
@@ -58,7 +68,7 @@ public class OCREngine {
      * @param language     Language code (e.g., "eng" for English)
      * @throws OCRException if initialization fails
      */
-    public void initialize(String tessdataPath, String language) throws OCRException {
+    public synchronized void initialize(String tessdataPath, String language) throws OCRException {
         try {
             this.tessdataPath = tessdataPath;
 
@@ -116,7 +126,7 @@ public class OCREngine {
      * @return OCR result containing detected text blocks
      * @throws OCRException if processing fails
      */
-    public OCRResult processImage(BufferedImage image, OCRConfiguration config) throws OCRException {
+    public synchronized OCRResult processImage(BufferedImage image, OCRConfiguration config) throws OCRException {
         if (!initialized) {
             throw new OCRException("OCR engine not initialized. Call initialize() first.");
         }
@@ -216,7 +226,7 @@ public class OCREngine {
      * @return Extracted text as a string
      * @throws OCRException if processing fails
      */
-    public String extractText(BufferedImage image, OCRConfiguration config) throws OCRException {
+    public synchronized String extractText(BufferedImage image, OCRConfiguration config) throws OCRException {
         if (!initialized) {
             throw new OCRException("OCR engine not initialized. Call initialize() first.");
         }
