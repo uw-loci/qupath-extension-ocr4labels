@@ -18,6 +18,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import qupath.ext.ocr4labels.controller.OCRController;
 import qupath.ext.ocr4labels.model.BoundingBox;
+import qupath.ext.ocr4labels.model.LabelExtractionConfig;
 import qupath.ext.ocr4labels.model.OCRConfiguration;
 import qupath.ext.ocr4labels.model.OCRResult;
 import qupath.ext.ocr4labels.model.OCRTemplate;
@@ -28,6 +29,7 @@ import qupath.ext.ocr4labels.service.OCREngine;
 import qupath.ext.ocr4labels.service.UnifiedDecoderService;
 import qupath.ext.ocr4labels.utilities.LabelImageUtility;
 import qupath.ext.ocr4labels.utilities.OCRMetadataManager;
+import qupath.ext.ocr4labels.utilities.ProjectLabelImages;
 import qupath.ext.ocr4labels.utilities.TextFilters;
 import qupath.ext.ocr4labels.utilities.TextMatcher;
 import qupath.fx.dialogs.Dialogs;
@@ -42,6 +44,7 @@ import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Dialog for batch OCR processing across all images in a project.
@@ -55,6 +58,11 @@ public class BatchOCRDialog {
     private final Project<?> project;
     private final OCREngine ocrEngine;
     private List<ProjectImageEntry<?>> imagesWithLabels;
+    // Label scan state: only the newest scan's result is used, and closing the window stops it
+    private final AtomicLong scanGeneration = new AtomicLong();
+    private boolean scanning = false;
+    private volatile boolean closed = false;
+    private Button chooseImagesButton;
     // Images picked with "Choose Images..."; null until the user picks, meaning all with labels
     private Set<ProjectImageEntry<?>> chosenImages;
     private Label selectionLabel;
@@ -88,59 +96,97 @@ public class BatchOCRDialog {
         this.qupath = qupath;
         this.project = qupath.getProject();
         this.ocrEngine = ocrEngine;
-        this.imagesWithLabels = findImagesWithLabels();
+        this.imagesWithLabels = new ArrayList<>();
         this.imageEntries = FXCollections.observableArrayList();
         this.processingCancelled = new AtomicBoolean(false);
     }
 
-    private List<ProjectImageEntry<?>> findImagesWithLabels() {
-        return findImagesWithLabels(null);
+    /**
+     * Looks for the project's label images on a background thread and lists them when done.
+     *
+     * @param extraction when not null, images holding its source image are listed too
+     */
+    private void scanProjectForLabels(LabelExtractionConfig extraction) {
+        if (project == null) {
+            return;
+        }
+        long generation = scanGeneration.incrementAndGet();
+        List<ProjectImageEntry<?>> entries = new ArrayList<>(project.getImageList());
+        scanning = true;
+        processButton.setDisable(true);
+        chooseImagesButton.setDisable(true);
+        progressBar.setVisible(true);
+        progressBar.setProgress(ProgressBar.INDETERMINATE_PROGRESS);
+        statusLabel.setText(String.format("Looking for label images in %d project images...", entries.size()));
+        updateSelectionLabel();
+
+        Thread thread = new Thread(() -> {
+            ProjectLabelImages.Scan<ProjectImageEntry<?>> scan;
+            try {
+                scan = ProjectLabelImages.findEntriesWithLabels(
+                        entries,
+                        entry -> entry.readImageData(),
+                        extraction,
+                        ProjectImageEntry::getImageName,
+                        () -> closed || generation != scanGeneration.get());
+            } catch (Throwable t) {
+                logger.error("Looking for label images failed", t);
+                Platform.runLater(() -> failLabelScan(generation, t));
+                return;
+            }
+            Platform.runLater(() -> finishLabelScan(generation, scan, extraction));
+        }, "ocr4labels-label-scan");
+        thread.setDaemon(true);
+        thread.start();
     }
 
-    /**
-     * Finds project images that have label images available.
-     * When an extraction config is provided, also includes images that
-     * have the referenced associated image (e.g., "macro") even if they
-     * lack a dedicated "label" image.
-     */
-    private List<ProjectImageEntry<?>> findImagesWithLabels(
-            qupath.ext.ocr4labels.model.LabelExtractionConfig extractionConfig) {
-        List<ProjectImageEntry<?>> result = new ArrayList<>();
-        if (project == null) return result;
-
-        String extractionSource = (extractionConfig != null)
-                ? extractionConfig.getSourceImageName() : null;
-
-        for (ProjectImageEntry<?> entry : project.getImageList()) {
-            try {
-                ImageData<?> imageData = entry.readImageData();
-                if (imageData == null) continue;
-
-                if (LabelImageUtility.isLabelImageAvailable(imageData)) {
-                    result.add(entry);
-                } else if (extractionSource != null) {
-                    // Check if this image has the extraction source (e.g., "macro")
-                    var names = imageData.getServer().getAssociatedImageList();
-                    if (names != null && names.stream()
-                            .anyMatch(n -> n.equalsIgnoreCase(extractionSource))) {
-                        result.add(entry);
-                    }
-                }
-            } catch (Exception e) {
-                logger.debug("Could not check image for label: {}", entry.getImageName());
-            }
+    private void finishLabelScan(long generation, ProjectLabelImages.Scan<ProjectImageEntry<?>> scan,
+            LabelExtractionConfig extraction) {
+        if (generation != scanGeneration.get()) {
+            return;
         }
-        return result;
+        endLabelScan();
+        imagesWithLabels = scan.withLabels();
+        rebuildImageEntries();
+        logger.info("Found {} images with a label image ({} could not be read)",
+                imagesWithLabels.size(), scan.unreadable().size());
+
+        int unreadable = scan.unreadable().size();
+        if (unreadable > 0) {
+            String message = String.format(
+                    "%d image(s) could not be read and were skipped. See the log for details.", unreadable);
+            statusLabel.setText(message);
+            Dialogs.showWarningNotification("Batch OCR - Images Not Read", message);
+        } else if (imagesWithLabels.isEmpty()) {
+            statusLabel.setText("No images in the project have a label image.");
+            if (extraction == null) {
+                Dialogs.showWarningNotification("Batch OCR - No Label Images",
+                        "No images in the project have label images available.\n"
+                        + "A template with a label source can read labels from another image, such as the macro.");
+            }
+        } else {
+            statusLabel.setText("");
+        }
+    }
+
+    private void failLabelScan(long generation, Throwable failure) {
+        if (generation != scanGeneration.get()) {
+            return;
+        }
+        endLabelScan();
+        updateSelectionLabel();
+        statusLabel.setText("Looking for label images failed.");
+        Dialogs.showErrorMessage("Batch OCR - Error", "Looking for label images failed: " + failure.getMessage());
+    }
+
+    private void endLabelScan() {
+        scanning = false;
+        progressBar.setVisible(false);
+        chooseImagesButton.setDisable(false);
+        processButton.setDisable(currentTemplate == null);
     }
 
     private void showDialog() {
-        if (imagesWithLabels.isEmpty()) {
-            // Don't block -- a template with extraction config may add images.
-            // The dialog will show an empty list until a template is loaded.
-            logger.info("No images with standard label images found. "
-                    + "Load a template with label extraction config to include macro images.");
-        }
-
         stage = new Stage();
         stage.setTitle("Batch OCR Processing");
         stage.initOwner(qupath.getStage());
@@ -153,9 +199,11 @@ public class BatchOCRDialog {
 
         Scene scene = new Scene(root, 900, 650);
         stage.setScene(scene);
+        stage.setOnHidden(e -> closed = true);
         stage.show();
 
         rebuildImageEntries();
+        scanProjectForLabels(null);
     }
 
     /**
@@ -179,7 +227,9 @@ public class BatchOCRDialog {
     }
 
     private void updateSelectionLabel() {
-        if (selectionLabel != null) {
+        if (selectionLabel != null && scanning) {
+            selectionLabel.setText("Looking for label images...");
+        } else if (selectionLabel != null) {
             selectionLabel.setText(String.format(
                     "%d of %d images with labels will be processed (%d images in project).",
                     imageEntries.size(), imagesWithLabels.size(), project.getImageList().size()));
@@ -220,7 +270,8 @@ public class BatchOCRDialog {
         titleLabel.setStyle("-fx-font-size: 16px; -fx-font-weight: bold;");
 
         selectionLabel = new Label();
-        Button chooseButton = new Button("Choose Images...");
+        chooseImagesButton = new Button("Choose Images...");
+        Button chooseButton = chooseImagesButton;
         chooseButton.setTooltip(new Tooltip(
                 "Pick which images this template is run on.\n\n"
                 + "A template only fits labels with the same layout. If the project mixes\n"
@@ -885,16 +936,12 @@ public class BatchOCRDialog {
             currentTemplate = OCRTemplate.loadFromFile(file);
             templateTable.setItems(FXCollections.observableArrayList(
                     currentTemplate.getFieldMappings()));
-            processButton.setDisable(false);
+            processButton.setDisable(scanning);
 
             // If template has extraction config, re-scan project to include
             // images that have the referenced associated image (e.g., "macro")
             if (currentTemplate.hasLabelExtraction()) {
-                imagesWithLabels = findImagesWithLabels(currentTemplate.getLabelExtraction());
-                logger.info("Re-scanned with extraction config '{}': {} images found",
-                        currentTemplate.getLabelExtraction().getSourceImageName(),
-                        imagesWithLabels.size());
-                rebuildImageEntries();
+                scanProjectForLabels(currentTemplate.getLabelExtraction());
             }
 
             // Update results table columns to match template fields
@@ -1040,26 +1087,27 @@ public class BatchOCRDialog {
         try {
             entry.setStatus("Processing...");
 
-            ImageData<?> imageData = entry.getProjectEntry().readImageData();
-            if (imageData == null) {
-                entry.setStatus("Error");
-                entry.setFieldsFound("N/A");
-                return;
-            }
-
-            // Try label extraction config from template first, then standard lookup
             BufferedImage labelImage = null;
-            if (currentTemplate != null && currentTemplate.hasLabelExtraction()) {
-                labelImage = LabelImageUtility.retrieveImageWithExtraction(
-                        imageData, currentTemplate.getLabelExtraction());
-                if (labelImage != null) {
-                    logger.debug("Extracted label from '{}' for {}",
-                            currentTemplate.getLabelExtraction().getSourceImageName(),
-                            entry.getImageName());
+            try (ImageData<?> imageData = entry.getProjectEntry().readImageData()) {
+                if (imageData == null) {
+                    entry.setStatus("Error");
+                    entry.setFieldsFound("N/A");
+                    return;
                 }
-            }
-            if (labelImage == null) {
-                labelImage = LabelImageUtility.retrieveLabelImage(imageData);
+
+                // Try label extraction config from template first, then standard lookup
+                if (currentTemplate != null && currentTemplate.hasLabelExtraction()) {
+                    labelImage = LabelImageUtility.retrieveImageWithExtraction(
+                            imageData, currentTemplate.getLabelExtraction());
+                    if (labelImage != null) {
+                        logger.debug("Extracted label from '{}' for {}",
+                                currentTemplate.getLabelExtraction().getSourceImageName(),
+                                entry.getImageName());
+                    }
+                }
+                if (labelImage == null) {
+                    labelImage = LabelImageUtility.retrieveLabelImage(imageData);
+                }
             }
             if (labelImage == null) {
                 entry.setStatus("No label");

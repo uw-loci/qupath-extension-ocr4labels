@@ -117,6 +117,9 @@ The saved template preserves each region's position, type, and metadata key. Whe
 
 1. Open a project with multiple images
 2. Go to **Extensions > OCR for Labels > Run OCR on Project...**
+   The dialog opens at once and looks for label images in the background; the image count
+   and **Choose Images...** become available when the search ends. Images that could not be
+   read are counted in the status line and named in the log.
 3. Create or load a template:
    - Click **Create from Current Image** to use the single-image dialog
    - Or click **Load Template...** to use a previously saved template

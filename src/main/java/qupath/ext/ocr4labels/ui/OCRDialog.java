@@ -37,6 +37,7 @@ import qupath.ext.ocr4labels.preferences.OCRPreferences;
 import qupath.ext.ocr4labels.service.OCREngine;
 import qupath.ext.ocr4labels.utilities.RegionCrop;
 import qupath.ext.ocr4labels.utilities.LabelImageUtility;
+import qupath.ext.ocr4labels.utilities.ProjectLabelImages;
 import qupath.ext.ocr4labels.utilities.MetadataKeyValidator;
 import qupath.ext.ocr4labels.utilities.OCRMetadataManager;
 import qupath.fx.dialogs.Dialogs;
@@ -93,6 +94,10 @@ public class OCRDialog {
 
     // Current state
     private ProjectImageEntry<?> selectedEntry;
+    // Counts label-image loads; FX thread only. A finished load applies only if it is the newest.
+    private long labelLoadGeneration = 0;
+    private static final String NO_LABEL_TEXT =
+            "No Label Found\n\nSelect an image from the list,\nor this image has no label.";
     private BufferedImage labelImage;
     private qupath.ext.ocr4labels.model.LabelExtractionConfig labelExtractionConfig;
 
@@ -495,20 +500,7 @@ public class OCRDialog {
         labelSourceBtn.setOnAction(e -> {
             ProjectImageEntry<?> currentEntry = entryListView.getSelectionModel().getSelectedItem();
             if (currentEntry == null) return;
-            try {
-                ImageData<?> iData = currentEntry.readImageData();
-                LabelExtractionDialog extractionDialog = new LabelExtractionDialog(iData);
-                java.util.Optional<qupath.ext.ocr4labels.model.LabelExtractionConfig> result =
-                        extractionDialog.showAndWait(labelExtractionConfig);
-                result.ifPresent(config -> {
-                    labelExtractionConfig = config;
-                    logger.info("Label extraction configured: {}", config);
-                    // Reload the current entry with the new extraction config
-                    loadLabelImageForEntry(currentEntry);
-                });
-            } catch (Exception ex) {
-                logger.error("Failed to open label source dialog: {}", ex.getMessage(), ex);
-            }
+            openLabelSourceDialog(currentEntry, labelSourceBtn);
         });
 
         // Keep reference for backward compatibility
@@ -644,6 +636,72 @@ public class OCRDialog {
     }
 
     /**
+     * Opens the entry's image on a background thread, shows the label source dialog and
+     * closes the image again when the dialog is done.
+     *
+     * @param entry the entry whose associated images are offered
+     * @param button the button that opened the dialog; disabled while the image is opening
+     */
+    private void openLabelSourceDialog(ProjectImageEntry<?> entry, Button button) {
+        button.setDisable(true);
+        progressIndicator.setVisible(true);
+        Thread thread = new Thread(() -> {
+            ImageData<?> opened = null;
+            Throwable failure = null;
+            try {
+                opened = entry.readImageData();
+                if (opened != null) {
+                    opened.getServer();
+                }
+            } catch (Throwable t) {
+                failure = t;
+            }
+            ImageData<?> iData = opened;
+            Throwable error = failure;
+            Platform.runLater(() -> {
+                button.setDisable(false);
+                progressIndicator.setVisible(false);
+                try {
+                    if (error != null || iData == null) {
+                        logger.error("Failed to open image for label source dialog: {}",
+                                entry.getImageName(), error);
+                        Dialogs.showErrorMessage("Label Source - Error",
+                                "Could not open the image: "
+                                + (error != null ? error.getMessage() : "no image data"));
+                        return;
+                    }
+                    LabelExtractionDialog extractionDialog = new LabelExtractionDialog(iData);
+                    java.util.Optional<qupath.ext.ocr4labels.model.LabelExtractionConfig> result =
+                            extractionDialog.showAndWait(labelExtractionConfig);
+                    result.ifPresent(config -> {
+                        labelExtractionConfig = config;
+                        logger.info("Label extraction configured: {}", config);
+                        // Reload the entry with the new extraction config, if it is still the one shown
+                        if (entry == entryListView.getSelectionModel().getSelectedItem()) {
+                            loadLabelImageForEntry(entry, null);
+                        }
+                    });
+                } finally {
+                    closeQuietly(iData, entry);
+                }
+            });
+        }, "ocr4labels-label-source");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private static void closeQuietly(ImageData<?> imageData, ProjectImageEntry<?> entry) {
+        if (imageData == null) {
+            return;
+        }
+        try {
+            imageData.close();
+        } catch (Exception e) {
+            logger.warn("Could not close image '{}'", entry.getImageName(), e);
+        }
+    }
+
+    /**
      * Handles selection of a project entry from the list.
      */
     private void onEntrySelected(ProjectImageEntry<?> entry) {
@@ -672,57 +730,63 @@ public class OCRDialog {
         fieldEntries.clear();
         currentResult = null;
 
-        // Load label image for the entry
-        loadLabelImageForEntry(entry);
-
         // Update UI
         updateMetadataPreview();
         drawBoundingBoxes();
 
-        // Auto-run scan if enabled and we have a label image
+        // Load label image for the entry, then auto-run the scan if enabled and there is one.
         // Uses performUnifiedScan to respect current Scope/Type settings (e.g. Try Both)
-        if (labelImage != null && OCRPreferences.isAutoRunOnEntrySwitch()) {
-            Platform.runLater(this::performUnifiedScan);
-        }
+        loadLabelImageForEntry(entry, () -> {
+            drawBoundingBoxes();
+            if (labelImage != null && OCRPreferences.isAutoRunOnEntrySwitch()) {
+                performUnifiedScan();
+            }
+        });
     }
 
     /**
-     * Loads the label image for a project entry.
+     * Loads the label image for a project entry on a background thread and shows it.
+     * A load overtaken by a newer one is dropped.
+     *
+     * @param entry the entry to read
+     * @param afterLoad run on the FX thread once the image (or the placeholder) is shown; may be null
      */
-    private void loadLabelImageForEntry(ProjectImageEntry<?> entry) {
-        try {
-            ImageData<?> imageData = entry.readImageData();
-            if (imageData == null) {
-                labelImage = null;
-                showNoLabelPlaceholder();
-                return;
-            }
+    private void loadLabelImageForEntry(ProjectImageEntry<?> entry, Runnable afterLoad) {
+        long generation = ++labelLoadGeneration;
+        qupath.ext.ocr4labels.model.LabelExtractionConfig extraction = labelExtractionConfig;
+        labelImage = null;
+        showNoLabelPlaceholder();
+        noLabelLabel.setText("Loading label image...");
+        progressIndicator.setVisible(true);
 
-            // Try label extraction config first (for macro images without dedicated labels)
-            if (labelExtractionConfig != null) {
-                labelImage = LabelImageUtility.retrieveImageWithExtraction(
-                        imageData, labelExtractionConfig);
-                if (labelImage != null) {
-                    logger.info("Loaded label via extraction config from '{}'",
-                            labelExtractionConfig.getSourceImageName());
-                    updateImageDisplay();
+        Thread thread = new Thread(() -> {
+            BufferedImage loaded = null;
+            Throwable failure = null;
+            try {
+                loaded = ProjectLabelImages.loadLabelImage(entry, e -> e.readImageData(), extraction);
+            } catch (Throwable t) {
+                failure = t;
+            }
+            BufferedImage image = loaded;
+            Throwable error = failure;
+            Platform.runLater(() -> {
+                if (generation != labelLoadGeneration) {
                     return;
                 }
-            }
-
-            // Fall back to standard keyword-based lookup
-            if (LabelImageUtility.isLabelImageAvailable(imageData)) {
-                labelImage = LabelImageUtility.retrieveLabelImage(imageData);
+                progressIndicator.setVisible(false);
+                noLabelLabel.setText(NO_LABEL_TEXT);
+                if (error != null) {
+                    logger.error("Failed to load image data for entry: {}", entry.getImageName(), error);
+                }
+                labelImage = image;
                 updateImageDisplay();
-            } else {
-                labelImage = null;
-                showNoLabelPlaceholder();
-            }
-        } catch (IOException e) {
-            logger.error("Failed to load image data for entry: {}", entry.getImageName(), e);
-            labelImage = null;
-            showNoLabelPlaceholder();
-        }
+                if (afterLoad != null) {
+                    afterLoad.run();
+                }
+            });
+        }, "ocr4labels-label-load");
+        thread.setDaemon(true);
+        thread.start();
     }
 
     /**
@@ -904,7 +968,7 @@ public class OCRDialog {
         imageView.setPreserveRatio(true);
 
         // Placeholder for no label
-        noLabelLabel = new Label("No Label Found\n\nSelect an image from the list,\nor this image has no label.");
+        noLabelLabel = new Label(NO_LABEL_TEXT);
         noLabelLabel.setStyle("-fx-font-size: 14px; -fx-text-fill: gray; -fx-text-alignment: center;");
         noLabelLabel.setVisible(true);
 
@@ -3518,7 +3582,7 @@ public class OCRDialog {
                 // Reload current entry with extraction config
                 ProjectImageEntry<?> currentEntry = entryListView.getSelectionModel().getSelectedItem();
                 if (currentEntry != null) {
-                    loadLabelImageForEntry(currentEntry);
+                    loadLabelImageForEntry(currentEntry, null);
                 }
             }
 

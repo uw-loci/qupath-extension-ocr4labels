@@ -13,10 +13,8 @@ import qupath.ext.ocr4labels.service.UnifiedDecoderService;
 import qupath.ext.ocr4labels.ui.BatchOCRDialog;
 import qupath.ext.ocr4labels.ui.OCRDialog;
 import qupath.ext.ocr4labels.ui.OCRSettingsDialog;
-import qupath.ext.ocr4labels.utilities.LabelImageUtility;
 import qupath.fx.dialogs.Dialogs;
 import qupath.lib.gui.QuPathGUI;
-import qupath.lib.images.ImageData;
 
 import java.awt.image.BufferedImage;
 import java.io.File;
@@ -109,25 +107,7 @@ public class OCRController {
             return;
         }
 
-        // Count images with labels
-        long imagesWithLabels = project.getImageList().stream()
-                .filter(entry -> {
-                    try {
-                        ImageData<?> data = entry.readImageData();
-                        return data != null && LabelImageUtility.isLabelImageAvailable(data);
-                    } catch (Exception e) {
-                        return false;
-                    }
-                })
-                .count();
-
-        if (imagesWithLabels == 0) {
-            Dialogs.showWarningNotification("OCR Warning",
-                    "No images in the project have label images available.");
-            return;
-        }
-
-        // Show batch processing dialog
+        // The dialog looks for label images itself, on a background thread
         BatchOCRDialog.show(qupath, ocrEngine);
     }
 
