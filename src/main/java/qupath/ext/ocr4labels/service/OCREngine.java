@@ -219,41 +219,6 @@ public class OCREngine {
     }
 
     /**
-     * Performs simple OCR and returns only the full text.
-     *
-     * @param image  The image to process
-     * @param config OCR configuration settings
-     * @return Extracted text as a string
-     * @throws OCRException if processing fails
-     */
-    public synchronized String extractText(BufferedImage image, OCRConfiguration config) throws OCRException {
-        if (!initialized) {
-            throw new OCRException("OCR engine not initialized. Call initialize() first.");
-        }
-
-        try {
-            applyConfiguration(config);
-
-            BufferedImage processedImage = image;
-            if (config.isEnablePreprocessing()) {
-                processedImage = preprocessImage(image, config);
-            }
-
-            if (config.isDetectOrientation() && config.isAutoRotate()) {
-                OrientationResult orientation = detectOrientation(processedImage);
-                if (orientation.degrees != 0) {
-                    processedImage = rotateImage(processedImage, orientation.degrees);
-                }
-            }
-
-            return tesseract.doOCR(processedImage).trim();
-
-        } catch (TesseractException e) {
-            throw new OCRException("Text extraction failed: " + e.getMessage(), e);
-        }
-    }
-
-    /**
      * Logs the page segmentation mode Tesseract will use and the orientation settings.
      * Logged once, then again only when it changes.
      */

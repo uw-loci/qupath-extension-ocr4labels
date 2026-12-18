@@ -12,7 +12,6 @@ import qupath.ext.ocr4labels.model.TextBlock;
 import java.awt.*;
 import java.awt.image.BufferedImage;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
 
 /**
  * Unified decoder service that dispatches to either OCR (Tesseract) or barcode (ZXing)
@@ -187,20 +186,6 @@ public class UnifiedDecoderService {
     }
 
     /**
-     * Decodes content asynchronously.
-     *
-     * @param image The full image
-     * @param region The region to decode
-     * @param regionType The type of content to decode
-     * @param config OCR configuration
-     * @return CompletableFuture containing the decoded result
-     */
-    public CompletableFuture<DecodedResult> decodeRegionAsync(BufferedImage image, Rectangle region,
-                                                               RegionType regionType, OCRConfiguration config) {
-        return CompletableFuture.supplyAsync(() -> decodeRegion(image, region, regionType, config));
-    }
-
-    /**
      * Extracts a region from the image, clamped to image bounds.
      */
     private BufferedImage extractRegion(BufferedImage image, Rectangle region) {
@@ -351,12 +336,5 @@ public class UnifiedDecoderService {
         // No barcode found - fall back to OCR
         logger.debug("AUTO mode: no barcode found, falling back to OCR");
         return decodeAsText(image, region, config, startTime);
-    }
-
-    /**
-     * Gets the barcode engine for direct access if needed.
-     */
-    public BarcodeEngine getBarcodeEngine() {
-        return barcodeEngine;
     }
 }

@@ -310,51 +310,6 @@ public class TextMatcher {
     }
 
     /**
-     * Finds all matches within the threshold, sorted by score.
-     *
-     * @param ocrText The OCR-detected text to match
-     * @param maxResults Maximum number of results to return
-     * @return List of matches sorted by distance (best first)
-     */
-    public List<MatchResult> findAllMatches(String ocrText, int maxResults) {
-        if (ocrText == null || ocrText.isEmpty() || vocabulary.isEmpty()) {
-            return Collections.emptyList();
-        }
-
-        String normalizedInput = caseInsensitive ? ocrText.toLowerCase(Locale.ROOT) : ocrText;
-        List<MatchResult> matches = new ArrayList<>();
-
-        for (String candidate : vocabulary) {
-            String normalizedCandidate = caseInsensitive ? candidate.toLowerCase(Locale.ROOT) : candidate;
-
-            // Quick length check
-            int lenDiff = Math.abs(normalizedInput.length() - normalizedCandidate.length());
-            if (lenDiff > maxEditDistance) {
-                continue;
-            }
-
-            double distance = calculateEditDistance(normalizedInput, normalizedCandidate);
-
-            if (distance <= maxEditDistance) {
-                double similarity = calculateSimilarity(normalizedInput, normalizedCandidate, distance);
-                if (similarity >= minSimilarity) {
-                    matches.add(new MatchResult(candidate, ocrText, distance, similarity));
-                }
-            }
-        }
-
-        // Sort by distance (best matches first)
-        matches.sort(Comparator.comparingDouble(MatchResult::getEditDistance));
-
-        // Limit results
-        if (matches.size() > maxResults) {
-            return matches.subList(0, maxResults);
-        }
-
-        return matches;
-    }
-
-    /**
      * Calculates the edit distance between two strings.
      * Uses weighted Levenshtein if OCR weights are enabled, standard otherwise.
      *
@@ -459,33 +414,6 @@ public class TextMatcher {
         int maxLength = Math.max(s1.length(), s2.length());
         if (maxLength == 0) return 1.0;
         return 1.0 - (editDistance / maxLength);
-    }
-
-    /**
-     * Applies vocabulary matching to correct all values in the given map.
-     *
-     * @param fieldValues Map of field names to OCR-detected values
-     * @return Map of field names to corrected values (unchanged if no match found)
-     */
-    public Map<String, String> correctAll(Map<String, String> fieldValues) {
-        Map<String, String> corrected = new LinkedHashMap<>();
-
-        for (Map.Entry<String, String> entry : fieldValues.entrySet()) {
-            String key = entry.getKey();
-            String value = entry.getValue();
-
-            MatchResult match = findBestMatch(value);
-            if (match != null && match.getEditDistance() > 0) {
-                corrected.put(key, match.getMatchedValue());
-                logger.debug("Corrected '{}' -> '{}' (distance={}, similarity={:.2f})",
-                        value, match.getMatchedValue(),
-                        match.getEditDistance(), match.getSimilarity());
-            } else {
-                corrected.put(key, value);
-            }
-        }
-
-        return corrected;
     }
 
     // Getters and setters

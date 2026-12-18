@@ -110,24 +110,6 @@ public class TextFilters {
     }
 
     /**
-     * Applies multiple filters in sequence.
-     *
-     * @param text The text to filter
-     * @param filters The filters to apply in order
-     * @return The filtered text
-     */
-    public static String applyAll(String text, TextFilter... filters) {
-        if (text == null || text.isEmpty() || filters == null) {
-            return text;
-        }
-        String result = text;
-        for (TextFilter filter : filters) {
-            result = apply(result, filter);
-        }
-        return result;
-    }
-
-    /**
      * Represents a text filter with its display name, button label, tooltip, and regex.
      */
     public static class TextFilter {

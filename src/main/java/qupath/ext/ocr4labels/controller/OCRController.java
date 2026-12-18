@@ -218,20 +218,6 @@ public class OCRController {
     }
 
     /**
-     * Gets the barcode engine for direct access.
-     */
-    public BarcodeEngine getBarcodeEngine() {
-        return barcodeEngine;
-    }
-
-    /**
-     * Gets the unified decoder service.
-     */
-    public UnifiedDecoderService getUnifiedDecoder() {
-        return unifiedDecoder;
-    }
-
-    /**
      * Ensures the OCR engine is initialized.
      * Directs user to OCR Settings if not configured.
      *
@@ -341,13 +327,6 @@ public class OCRController {
                 .literalText(OCRPreferences.isLiteralText())
                 .pageSegMode(OCRPreferences.getPageSegMode())
                 .build();
-    }
-
-    /**
-     * Checks if the OCR engine is initialized.
-     */
-    public boolean isEngineInitialized() {
-        return engineInitialized && ocrEngine.isInitialized();
     }
 
     /**
